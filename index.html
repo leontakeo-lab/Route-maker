@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>サイクルルートメーカー</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+:root{--bg:#f1f3ef;--ink:#1c2a2b;--sub:#5d6b6b;--line:#d3d9d3;--acc:#0f5c63;--route:#d6246e;--card:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#1a2122;--ink:#e6ecea;--sub:#9aabaa;--line:#324041;--acc:#4fb3bb;--card:#222c2d}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font:14px/1.5 "Hiragino Sans","Yu Gothic UI",Meiryo,system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+#app{display:flex;height:100%}
+#map{flex:1;min-width:0}
+aside{width:340px;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:12px;border-left:1px solid var(--line)}
+@media(max-width:720px){#app{flex-direction:column}#map{flex:none;height:52%}aside{width:auto;flex:1;border-left:0;border-top:1px solid var(--line)}}
+h1{font-size:17px;margin:0}
+label{display:block;font-size:12px;color:var(--sub);margin-bottom:2px}
+select,input[type=text]{width:100%;padding:7px 8px;font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px}
+.row{display:flex;gap:8px}.row>*{flex:1}
+.chk{display:flex;align-items:center;gap:6px;color:var(--ink);font-size:13px;margin:0}
+button{font:inherit;padding:8px 10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button.p{background:var(--acc);border-color:var(--acc);color:#fff}
+button:disabled{opacity:.4;cursor:default}
+#st{font-weight:600;min-height:21px}
+#msg{color:var(--sub);font-size:12px;min-height:18px}
+#msg.err{color:#c0392b}
+ol{list-style:none;margin:0;padding:0;max-height:170px;overflow:auto}
+li{display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--line);font-size:13px}
+li span{flex:1}
+li button{padding:0 8px;line-height:22px}
+.pin{width:26px;height:26px;border-radius:50%;color:#fff;font:700 12px/22px sans-serif;text-align:center;border:2px solid #fff;box-shadow:0 1px 4px #0006}
+.hint{font-size:12px;color:var(--sub)}
+</style>
+</head>
+<body>
+<div id="app">
+<div id="map"></div>
+<aside>
+<h1>サイクルルートメーカー</h1>
+<div id="st"></div>
+<div id="msg"></div>
+<div class="hint">地図をタップして、スタート → 経由地 → 終点の順に置きます。ピンはドラッグで動かせます。</div>
+<div class="row"><input type="text" id="q" placeholder="地名・住所で検索"><button id="go" style="flex:none">検索</button></div>
+<div>
+<label>道の好み</label>
+<select id="pref">
+<option value="0.5">どんな道でも可</option>
+<option value="1">幹線道路優先</option>
+<option value="0">裏道・自転車道優先</option>
+</select>
+</div>
+<div class="row">
+<div><label>路面</label><select id="surf"><option value="0">気にしない</option><option value="0.7">舗装路を優先</option></select></div>
+<div><label>坂</label><select id="hill"><option value="0.5">ふつう</option><option value="0">なるべく避ける</option><option value="1">登ってもOK</option></select></div>
+</div>
+<div><label class="chk"><input type="checkbox" id="loop">スタート地点に戻るループにする</label>
+<label class="chk"><input type="checkbox" id="el" checked>標高データを付ける</label></div>
+<ol id="list"></ol>
+<div class="row"><button id="undo">1つ戻す</button><button id="clr">全消去</button></div>
+<div><label>ルート名（半角英数15字以内が確実）</label><input type="text" id="nm" value="Route"></div>
+<div class="row"><button class="p" id="gpx" disabled>GPXを保存</button><button class="p" id="tcx" disabled>TCXを保存</button></div>
+<div class="hint">GPX：ほぼ全機種で読み込めます。TCX：Garminなどで曲がり角の案内（ターンキュー）付き。</div>
+</aside>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+if(typeof L==='undefined'){
+  $('map').innerHTML='<p style="padding:18px;line-height:1.7"><b>地図ライブラリを読み込めませんでした。</b><br>このファイルをChrome・Safari・Edgeなど通常のブラウザで開き、インターネットに接続した状態で試してください。Claudeアプリ内のプレビューでは外部サーバーに接続できないため動きません。</p>';
+  throw new Error('Leaflet not loaded');
+}
+const map=L.map('map',{zoomControl:true}).setView([35.68,139.76],12);
+const at='<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank">地理院タイル</a>';
+const g=(p,e)=>L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/'+p+'/{z}/{x}/{y}.'+e,{attribution:at,maxNativeZoom:18,maxZoom:19});
+const base={'標準':g('std','png'),'淡色':g('pale','png'),'写真':g('seamlessphoto','jpg')};
+let tileErr=0;
+Object.values(base).forEach(l=>l.on('tileerror',()=>{if(++tileErr===3)msg('地図画像を取得できません。ネット接続と、ファイルを通常のブラウザで開いているかを確認してください',1)}));
+base['標準'].addTo(map);L.control.layers(base).addTo(map);
+let P=[],M=[],line=null,route=null,seq=0,tm=null;
+const COL={s:'#1f8a4c',g:'#c0392b',v:'#0f5c63'};
+
+function pin(t,c){return L.divIcon({className:'',html:'<div class="pin" style="background:'+c+'">'+t+'</div>',iconSize:[26,26],iconAnchor:[13,13]})}
+function render(){
+  M.forEach(m=>m.remove());M=[];
+  P.forEach((p,i)=>{
+    const first=i===0,last=i===P.length-1&&P.length>1;
+    const m=L.marker(p,{draggable:true,icon:pin(first?'S':last?'G':i,first?COL.s:last?COL.g:COL.v)}).addTo(map);
+    m.on('dragend',()=>{P[i]=m.getLatLng();render();plan()});
+    M.push(m);
+  });
+  $('list').innerHTML=P.map((p,i)=>{
+    const n=i===0?'スタート':(i===P.length-1?'終点':'経由地 '+i);
+    return '<li><span>'+n+'　<small>'+p.lat.toFixed(4)+', '+p.lng.toFixed(4)+'</small></span><button data-i="'+i+'">✕</button></li>';
+  }).join('');
+  document.querySelectorAll('#list button').forEach(b=>b.onclick=()=>{P.splice(+b.dataset.i,1);render();plan()});
+}
+map.on('click',e=>{P.push(e.latlng);render();plan()});
+$('undo').onclick=()=>{P.pop();render();plan()};
+$('clr').onclick=()=>{P=[];render();plan()};
+['pref','surf','hill','loop','el'].forEach(i=>$(i).onchange=plan);
+
+function search(){
+  const q=$('q').value.trim();if(!q)return;
+  fetch('https://msearch.gsi.go.jp/address-search/AddressSearch?q='+encodeURIComponent(q))
+    .then(r=>r.json()).then(a=>{
+      if(!a.length)return msg('見つかりませんでした',1);
+      const c=a[0].geometry.coordinates;map.setView([c[1],c[0]],14);msg('');
+    }).catch(()=>msg('検索に失敗しました',1));
+}
+$('go').onclick=search;$('q').onkeydown=e=>{if(e.key==='Enter')search()};
+
+function msg(t,err){$('msg').textContent=t;$('msg').className=err?'err':''}
+function dec(s){let i=0,la=0,lo=0,o=[];while(i<s.length){let b,sh=0,r=0;do{b=s.charCodeAt(i++)-63;r|=(b&31)<<sh;sh+=5}while(b>=32);la+=(r&1)?~(r>>1):r>>1;sh=0;r=0;do{b=s.charCodeAt(i++)-63;r|=(b&31)<<sh;sh+=5}while(b>=32);lo+=(r&1)?~(r>>1):r>>1;o.push([la/1e6,lo/1e6])}return o}
+function hav(a,b){const R=6371000,t=Math.PI/180,dl=(b[0]-a[0])*t,dn=(b[1]-a[1])*t;const x=Math.sin(dl/2)**2+Math.cos(a[0]*t)*Math.cos(b[0]*t)*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(x))}
+
+function plan(){clearTimeout(tm);seq++;route=null;$('gpx').disabled=$('tcx').disabled=true;tm=setTimeout(calc,700)}
+function clearRoute(){if(line){line.remove();line=null}route=null;$('st').textContent='';$('gpx').disabled=$('tcx').disabled=true}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function get(url){
+  for(let t=0;;t++){
+    let r;try{r=await fetch(url)}catch(e){}
+    if(r&&r.status!==429&&r.status<500)return r.json().catch(()=>({error:'HTTP '+r.status}));
+    if(t>=4)throw new Error('サーバーに接続できないか混雑しています。時間をおいて試してください');
+    await sleep(3000*(t+1));
+  }
+}
+function brg(a,b){const t=Math.PI/180,d=(b[1]-a[1])*t;return Math.round((Math.atan2(Math.sin(d)*Math.cos(b[0]*t),Math.cos(a[0]*t)*Math.sin(b[0]*t)-Math.sin(a[0]*t)*Math.cos(b[0]*t)*Math.cos(d))/t+360)%360)}
+const osrm=(a,b,x='')=>'https://routing.openstreetmap.de/routed-bike/route/v1/driving/'+a[1]+','+a[0]+';'+b[1]+','+b[0]+'?overview=false&geometries=geojson&steps=true'+x;
+// 長い区間は、自転車で走れる道路上（フェリー以外）に中継点を作って分割する
+async function anchors(q){
+  const A=[{p:q[0]}];
+  for(let i=1;i<q.length;i++){
+    const a=q[i-1],b=q[i];
+    if(hav(a,b)>50000){
+      msg('長距離の区間を分割中…');
+      let j=await get(osrm(a,b,'&exclude=ferry'));
+      if(j.code!=='Ok')j=await get(osrm(a,b));
+      if(j.code!=='Ok')throw new Error('長距離区間の下調べに失敗（'+(j.message||j.code||j.error)+'）');
+      const c=[];j.routes[0].legs[0].steps.forEach(t=>t.geometry.coordinates.forEach(x=>c.push({p:[x[1],x[0]],ok:t.mode==='cycling'})));
+      let len=0;const d=c.map((o,n)=>n?len+=hav(c[n-1].p,o.p):0);
+      const part=len/Math.ceil(len/60000);
+      for(let m=1,k=1;m<c.length-1;m++)if(c[m].ok&&d[m]>=part*k&&len-d[m]>5000){A.push({p:c[m].p,auto:true});k=Math.floor(d[m]/part)+1}
+    }
+    A.push({p:b});
+  }
+  return A;
+}
+// 条件付き計算ができない区間の代替経路
+async function fallback(a,b){
+  const j=await get(osrm(a,b));
+  if(j.code!=='Ok')throw new Error('代替経路も見つかりません（'+(j.message||j.code||j.error)+'）');
+  const pts=[],m=[];
+  j.routes[0].legs[0].steps.forEach(t=>{
+    const d=t.maneuver.modifier||'';
+    if(t.maneuver.type==='turn'&&/left|right/.test(d))m.push({begin_shape_index:pts.length,type:/left/.test(d)?15:10,instruction:''});
+    t.geometry.coordinates.forEach(x=>pts.push([x[1],x[0]]));
+  });
+  return{trip:{summary:{time:j.routes[0].duration},legs:[{pts,maneuvers:m}]}};
+}
+const segCache=new Map();
+async function calc(){
+  const my=++seq;
+  const q=P.map(p=>[p.lat,p.lng]);
+  if($('loop').checked&&q.length>=2)q.push(q[0]);
+  if(q.length<2){clearRoute();msg(q.length?'次は経由地か終点をタップしてください':'');return}
+  try{
+    const A=await anchors(q);
+    let sh=[],cues=[],time=0;const fb=[];
+    for(let s=1;s<A.length;s++){
+      if(my!==seq)return;
+      msg('ルートを計算中… '+s+' / '+(A.length-1));
+      const from={lat:A[s-1].p[0],lon:A[s-1].p[1]};
+      if(sh.length>1){from.heading=brg(sh[sh.length-2],sh[sh.length-1]);from.heading_tolerance=60}
+      const to={lat:A[s].p[0],lon:A[s].p[1]};
+      const ask=async()=>{
+        const url='https://valhalla1.openstreetmap.de/route?json='+encodeURIComponent(JSON.stringify({
+          locations:[from,to],costing:'bicycle',
+          costing_options:{bicycle:{bicycle_type:'Road',use_roads:+$('pref').value,use_hills:+$('hill').value,avoid_bad_surfaces:+$('surf').value,use_ferry:0}},
+          directions_options:{units:'kilometers',language:'ja-JP'}}));
+        if(segCache.has(url))return segCache.get(url);
+        let r;try{r=await get(url)}catch(e){r={error:e.message}}
+        if(r.trip)segCache.set(url,r);
+        await sleep(1100);return r;
+      };
+      let j=await ask();
+      if(!j.trip&&j.error_code&&from.heading!==undefined){delete from.heading;delete from.heading_tolerance;j=await ask()}
+      if(!j.trip){fb.push(s+'区間目: '+(j.error||'不明なエラー'));j=await fallback(A[s-1].p,A[s].p)}
+      time+=j.trip.summary.time;
+      j.trip.legs.forEach(l=>{
+        const pts=l.pts||dec(l.shape);let k=0;
+        // 自動中継点で行って戻る部分は取り除く
+        if(A[s-1].auto)while(sh.length>1&&pts.length>1&&hav(sh[sh.length-2],pts[1])<2){sh.pop();pts.shift();k++}
+        const base=sh.length?sh.length-1:0;
+        cues=cues.filter(c=>c.i<=base);
+        l.maneuvers.forEach(m=>{if(m.begin_shape_index>=k)cues.push({i:base+m.begin_shape_index-k,type:m.type,text:m.instruction})});
+        sh=sh.concat(sh.length?pts.slice(1):pts);
+      });
+    }
+    if(my!==seq)return;
+    const rt=build(sh,cues,time);
+    if($('el').checked){
+      try{await elev(rt,my)}
+      catch(e){if(my===seq){$('gpx').disabled=$('tcx').disabled=false;msg('標高を取得できませんでした（標高なしで保存できます）。条件を切り替えると再試行します',1)}return}
+    }
+    if(my!==seq)return;
+    stats();$('gpx').disabled=$('tcx').disabled=false;msg(fb.length?'完了。ただし次の区間は道の条件を反映していない代替経路です（'+fb.join(' / ')+'）':'完了しました',fb.length);
+  }catch(e){if(my===seq){clearRoute();msg('ルート作成に失敗：'+e.message,1)}}
+}
+
+function build(sh,cues,time){
+  const cum=[0];for(let i=1;i<sh.length;i++)cum[i]=cum[i-1]+hav(sh[i-1],sh[i]);
+  const dist=cum[cum.length-1],step=Math.max(25,dist/9000);
+  const keep=new Set(cues.map(c=>c.i));keep.add(0);keep.add(sh.length-1);
+  const pts=[],pc=[],at=new Map();let lc=-1e9;
+  const add=(p,d)=>{pts.push([p[0],p[1]]);pc.push(d);lc=d};
+  sh.forEach((p,i)=>{
+    if(i){const a=sh[i-1],d=cum[i]-cum[i-1],n=Math.ceil(d/(step*2));
+      for(let k=1;k<n;k++)add([a[0]+(p[0]-a[0])*k/n,a[1]+(p[1]-a[1])*k/n],cum[i-1]+d*k/n)}
+    if(keep.has(i)||cum[i]-lc>=step){at.set(i,pts.length);add(p,cum[i])}
+  });
+  route={pts,cum:pc,cues:cues.filter(c=>at.has(c.i)).map(c=>({i:at.get(c.i),type:c.type,text:c.text})),dist,time,gain:null};
+  const first=!line;if(line)line.remove();
+  line=L.polyline(sh,{color:'#d6246e',weight:5,opacity:.9}).addTo(map);
+  if(first)map.fitBounds(line.getBounds(),{padding:[30,30]});
+  stats();return route;
+}
+function stats(){
+  if(!route)return;
+  const r=route,t=Math.round(r.time/60);
+  $('st').textContent='距離 '+(r.dist/1000).toFixed(1)+' km ／ 目安 '+Math.floor(t/60)+'時間'+t%60+'分'+(r.gain!=null?' ／ 獲得標高 '+Math.round(r.gain)+' m':'');
+}
+// 国土地理院の標高タイル(DEM PNG)
+const Z=13,tiles=new Map();
+function tile(k){
+  if(!tiles.has(k))tiles.set(k,(async()=>{
+    for(let t=0;;t++){
+      try{
+        const r=await fetch('https://cyberjapandata.gsi.go.jp/xyz/dem_png/'+Z+'/'+k+'.png');
+        if(r.status===404)return null;
+        if(!r.ok)throw new Error(r.status);
+        const bm=await createImageBitmap(await r.blob(),{premultiplyAlpha:'none',colorSpaceConversion:'none'});
+        const c=document.createElement('canvas');c.width=c.height=256;
+        const x=c.getContext('2d',{willReadFrequently:true});x.drawImage(bm,0,0);
+        const d=x.getImageData(0,0,256,256).data;c.width=c.height=0;return d;
+      }catch(e){if(t>=3){tiles.delete(k);throw e}await sleep(1500*(t+1))}
+    }
+  })());
+  return tiles.get(k);
+}
+async function elev(rt,my){
+  const N=2**Z*256;
+  const at=rt.pts.map(p=>{const s=Math.sin(p[0]*Math.PI/180),x=Math.floor((p[1]+180)/360*N),y=Math.floor((.5-Math.log((1+s)/(1-s))/(4*Math.PI))*N);return{k:(x>>8)+'/'+(y>>8),o:((y&255)*256+(x&255))*4}});
+  const keys=[...new Set(at.map(a=>a.k))],data=new Map();
+  for(let i=0;i<keys.length;i+=4){
+    if(my!==seq)return;
+    msg('標高を取得中… '+i+' / '+keys.length);
+    await Promise.all(keys.slice(i,i+4).map(async k=>data.set(k,await tile(k))));
+  }
+  const h=at.map(a=>{const d=data.get(a.k);if(!d)return null;const v=d[a.o]*65536+d[a.o+1]*256+d[a.o+2];return v===8388608?null:(v>8388608?v-16777216:v)*.01});
+  let last=h.find(v=>v!==null);
+  if(last===undefined)throw new Error('標高データがない地域です');
+  h.forEach((v,i)=>{if(v===null)h[i]=last;else last=v});
+  h.forEach((v,i)=>rt.pts[i][2]=v);
+  // 前後約100mで平均し、3m以上の上りだけを積算
+  let lo=0,hi=0,sum=0,g=0,ref=null;
+  h.forEach((_,i)=>{
+    while(hi<h.length&&rt.cum[hi]<=rt.cum[i]+100)sum+=h[hi++];
+    while(rt.cum[lo]<rt.cum[i]-100)sum-=h[lo++];
+    const m=sum/(hi-lo);
+    if(ref===null)ref=m;else if(m-ref>=3){g+=m-ref;ref=m}else if(ref-m>=3)ref=m;
+  });
+  rt.gain=g;
+}
+
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const nm=()=>$('nm').value.trim()||'Route';
+function gpx(){
+  const n=esc(nm());
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="RouteMaker" xmlns="http://www.topografix.com/GPX/1/1"><metadata><name>'+n+'</name></metadata><trk><name>'+n+'</name><trkseg>'
+   +route.pts.map(p=>'<trkpt lat="'+p[0].toFixed(6)+'" lon="'+p[1].toFixed(6)+'">'+(p[2]!=null?'<ele>'+p[2].toFixed(1)+'</ele>':'')+'</trkpt>').join('\n')
+   +'</trkseg></trk></gpx>';
+}
+const L_=[14,15,16,19,21,24,13],R_=[9,10,11,18,20,23,12],S_=[17,22,25];
+function tcx(){
+  const r=route,t0=Date.UTC(2026,0,1),T=i=>new Date(t0+r.cum[i]/5.5*1000).toISOString();
+  const pos=p=>'<Position><LatitudeDegrees>'+p[0].toFixed(6)+'</LatitudeDegrees><LongitudeDegrees>'+p[1].toFixed(6)+'</LongitudeDegrees></Position>';
+  const tp=r.pts.map((p,i)=>'<Trackpoint><Time>'+T(i)+'</Time>'+pos(p)+(p[2]!=null?'<AltitudeMeters>'+p[2].toFixed(1)+'</AltitudeMeters>':'')+'<DistanceMeters>'+r.cum[i].toFixed(1)+'</DistanceMeters></Trackpoint>').join('\n');
+  const cp=r.cues.map(c=>{
+    const k=L_.includes(c.type)?'Left':R_.includes(c.type)?'Right':S_.includes(c.type)?'Straight':null;
+    if(!k)return'';
+    return '<CoursePoint><Name>'+k+'</Name><Time>'+T(c.i)+'</Time>'+pos(r.pts[c.i])+'<PointType>'+k+'</PointType><Notes>'+esc(c.text.slice(0,60))+'</Notes></CoursePoint>';
+  }).join('\n');
+  const last=r.pts.length-1;
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2"><Courses><Course><Name>'+esc(nm().slice(0,15))
+   +'</Name><Lap><TotalTimeSeconds>'+(r.cum[last]/5.5).toFixed(0)+'</TotalTimeSeconds><DistanceMeters>'+r.cum[last].toFixed(1)+'</DistanceMeters><BeginPosition>'
+   +pos(r.pts[0]).replace(/<\/?Position>/g,'')+'</BeginPosition><EndPosition>'+pos(r.pts[last]).replace(/<\/?Position>/g,'')+'</EndPosition><Intensity>Active</Intensity></Lap><Track>\n'
+   +tp+'\n</Track>\n'+cp+'\n</Course></Courses></TrainingCenterDatabase>';
+}
+function save(txt,ext,mime){
+  const a=document.createElement('a'),d=new Date(),z=n=>String(n).padStart(2,'0');
+  a.href=URL.createObjectURL(new Blob([txt],{type:mime}));
+  a.download=nm().replace(/[^\w\-]+/g,'_')+'-'+d.getFullYear()+z(d.getMonth()+1)+z(d.getDate())+'.'+ext;
+  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+}
+$('gpx').onclick=()=>route&&save(gpx(),'gpx','application/gpx+xml');
+$('tcx').onclick=()=>route&&save(tcx(),'tcx','application/vnd.garmin.tcx+xml');
+render();
+</script>
+</body>
+</html>
